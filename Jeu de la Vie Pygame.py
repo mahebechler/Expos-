@@ -1,73 +1,349 @@
 # Créé par Eleve, le 11/10/2026 en Python 3.7
 
+import os
 import random
 import pygame
 
 # ---------- Configuration ----------
-LARGEUR = 60
-HAUTEUR = 60
+# Le monde est bien plus grand que ce que l'on voit au départ.
+MONDE_LARGEUR = 2000
+MONDE_HAUTEUR = 2000
+
+# Cellules visibles au départ : 150 x 150
+CELLULES_VISIBLES = 150
+
+# Règles de Conway B3/S23 :
+# une cellule morte naît avec 3 voisins,
+# une cellule vivante survit avec 2 ou 3 voisins.
+NAISSANCE = (3,)
+SURVIE = (2, 3)
+
 PROBA_VIE = 0.25
 INTERVALLE = 0.05       # secondes entre deux générations
-GENERATIONS = 1000       # None = simulation infinie
-WINDOW_SIZE = 600
-CASE_SIZE = WINDOW_SIZE // LARGEUR
+WINDOW_SIZE = 900
+
+# Zoom : nombre de pixels pour une cellule
+ZOOM_INITIAL = WINDOW_SIZE / CELLULES_VISIBLES   # 150 cellules en largeur
+ZOOM_MIN = WINDOW_SIZE / max(MONDE_LARGEUR, MONDE_HAUTEUR)  # tout le monde
+ZOOM_MAX = 60.0
+FACTEUR_ZOOM = 1.2                     # pas de zoom à la molette
+VITESSE_DEPLACEMENT = 600              # pixels par seconde avec les flèches
 
 # Couleurs
 NOIR = (0, 0, 0)
 BLANC = (255, 255, 255)
 GRIS = (40, 40, 40)
+BLEU = (90, 150, 255)
+JAUNE = (255, 220, 80)
 
+
+# ---------- Motifs de base, au format RLE ----------
+
+RLE_INTEGRES = {
+    "Bloc": "x = 2, y = 2, rule = B3/S23\n2o$2o!",
+    "Clignotant": "x = 3, y = 1, rule = B3/S23\n3o!",
+    "Crapaud": "x = 4, y = 2, rule = B3/S23\nb3o$3o!",
+    "Planeur": "x = 3, y = 3, rule = B3/S23\nbo$2bo$3o!",
+    "Vaisseau LWSS": "x = 5, y = 4, rule = B3/S23\nbo2bo$o$o3bo$4o!",
+    "Pulsar": (
+        "x = 13, y = 13, rule = B3/S23\n"
+        "2b3o3b3o2b$11b$o4bobo4bo$o4bobo4bo$o4bobo4bo$2b3o3b3o2b$11b$"
+        "2b3o3b3o2b$o4bobo4bo$o4bobo4bo$o4bobo4bo$11b$2b3o3b3o2b!"
+    ),
+    "R-pentomino": "x = 3, y = 3, rule = B3/S23\nb2o$2o$bo!",
+    "Canon de Gosper": (
+        "x = 36, y = 9, rule = B3/S23\n"
+        "24bo$22bobo$12b2o6b2o12b2o$11bo3bo4b2o12b2o$2o8bo5bo3b2o$"
+        "2o8bo3bob2o4bobo$10bo5bo7bo$11bo3bo$12b2o!"
+    ),
+    "Gland": "x = 7, y = 3, rule = B3/S23\nbo5b$3bo3b$2o2b3o!",
+}
+
+
+def lire_rle(texte):
+    """Transforme un texte RLE en ensemble de cellules (x, y).
+
+    Retourne aussi False si le texte ne contient aucune cellule vivante.
+    """
+    lignes = []
+
+    for ligne in texte.splitlines():
+        ligne = ligne.strip()
+
+        if not ligne or ligne.startswith("#"):
+            continue
+
+        # En-tête du type "x = 3, y = 3, rule = B3/S23"
+        if "=" in ligne and ligne.lower().startswith("x"):
+            continue
+
+        lignes.append(ligne)
+
+    corps = "".join(lignes)
+    cellules = set()
+    x = 0
+    y = 0
+    nombre = ""
+
+    for caractere in corps:
+        if caractere.isdigit():
+            nombre += caractere
+            continue
+
+        n = int(nombre) if nombre else 1
+        nombre = ""
+
+        if caractere == "o" or caractere == "O":
+            for i in range(n):
+                cellules.add((x + i, y))
+            x += n
+
+        elif caractere == "b" or caractere == "B":
+            x += n
+
+        elif caractere == "$":
+            y += n
+            x = 0
+
+        elif caractere == "!":
+            break
+
+    return cellules
+
+
+def charger_motifs_integres():
+    """Lit les motifs de base écrits en RLE."""
+    motifs = {}
+
+    for nom, rle in RLE_INTEGRES.items():
+        cellules = lire_rle(rle)
+        if cellules:
+            motifs[nom] = cellules
+
+    return motifs
+
+
+MOTIFS = charger_motifs_integres()
+
+
+def choisir_fichier_rle():
+    """Ouvre la fenêtre de choix de fichier du système. Retourne un chemin ou None."""
+    try:
+        import tkinter
+        from tkinter import filedialog
+
+        racine = tkinter.Tk()
+        racine.withdraw()
+        chemin = filedialog.askopenfilename(
+            title="Choisir un fichier de motif (.rle)",
+            filetypes=[("Fichiers RLE", "*.rle"), ("Tous les fichiers", "*.*")]
+        )
+        racine.destroy()
+        return chemin
+
+    except Exception:
+        return None
+
+
+def importer_fichier_rle():
+    """Demande un fichier RLE et retourne (nom, cellules) ou None."""
+    chemin = choisir_fichier_rle()
+
+    if not chemin:
+        return None
+
+    try:
+        with open(chemin, "r", encoding="utf-8", errors="replace") as fichier:
+            texte = fichier.read()
+    except OSError:
+        return None
+
+    cellules = lire_rle(texte)
+
+    if not cellules:
+        return None
+
+    return os.path.basename(chemin), cellules
+
+
+# ---------- Fenêtre et vue ----------
 
 def init_fenetre():
     """Initialise Pygame et crée la fenêtre."""
     pygame.init()
+    pygame.font.init()
     fenetre = pygame.display.set_mode((WINDOW_SIZE, WINDOW_SIZE))
     pygame.display.set_caption("Jeu de la Vie")
     return fenetre
 
 
-def dessiner_grille(fenetre, grille):
-    """Dessine toutes les cellules vivantes et les lignes de la grille."""
+def creer_police():
+    """Police pour la liste des motifs."""
+    try:
+        return pygame.font.SysFont("Arial", 16)
+    except Exception:
+        return pygame.font.Font(None, 18)
+
+
+def vue_initiale():
+    """Vue centrée sur le monde qui montre 150 x 150 cellules."""
+    vue_x = (MONDE_LARGEUR - WINDOW_SIZE / ZOOM_INITIAL) / 2
+    vue_y = (MONDE_HAUTEUR - WINDOW_SIZE / ZOOM_INITIAL) / 2
+    return vue_x, vue_y, ZOOM_INITIAL
+
+
+def borner_vue(vue_x, vue_y, zoom):
+    """Empêche la vue de sortir du monde."""
+    colonnes_vues = WINDOW_SIZE / zoom
+
+    if colonnes_vues >= MONDE_LARGEUR:
+        vue_x = (MONDE_LARGEUR - colonnes_vues) / 2
+    else:
+        vue_x = min(max(vue_x, 0), MONDE_LARGEUR - colonnes_vues)
+
+    if colonnes_vues >= MONDE_HAUTEUR:
+        vue_y = (MONDE_HAUTEUR - colonnes_vues) / 2
+    else:
+        vue_y = min(max(vue_y, 0), MONDE_HAUTEUR - colonnes_vues)
+
+    return vue_x, vue_y
+
+
+def zoom_autour(vue_x, vue_y, zoom, facteur, souris_x, souris_y):
+    """Zoome en gardant le point sous la souris à la même place."""
+    nouveau_zoom = min(max(zoom * facteur, ZOOM_MIN), ZOOM_MAX)
+
+    # Point du monde qui se trouve sous la souris
+    monde_x = vue_x + souris_x / zoom
+    monde_y = vue_y + souris_y / zoom
+
+    vue_x = monde_x - souris_x / nouveau_zoom
+    vue_y = monde_y - souris_y / nouveau_zoom
+
+    return vue_x, vue_y, nouveau_zoom
+
+
+def cellules_visibles(zoom):
+    """Nombre de cellules en largeur et en hauteur que l'on voit."""
+    return WINDOW_SIZE / zoom
+
+
+def position_souris(vue_x, vue_y, zoom):
+    """Cellule du monde sous la souris, ou None si la souris est hors de la fenêtre."""
+    x, y = pygame.mouse.get_pos()
+
+    if not (0 <= x < WINDOW_SIZE and 0 <= y < WINDOW_SIZE):
+        return None
+
+    colonne = int(vue_x + x / zoom)
+    ligne = int(vue_y + y / zoom)
+
+    if 0 <= colonne < MONDE_LARGEUR and 0 <= ligne < MONDE_HAUTEUR:
+        return colonne, ligne
+
+    return None
+
+
+def cellules_du_motif(motif, colonne, ligne):
+    """Cellules du monde où poser le motif, centré sur le clic."""
+    xs = [x for (x, _) in motif]
+    ys = [y for (_, y) in motif]
+
+    largeur = max(xs) - min(xs) + 1
+    hauteur = max(ys) - min(ys) + 1
+
+    decalage_x = colonne - (min(xs) + largeur // 2)
+    decalage_y = ligne - (min(ys) + hauteur // 2)
+
+    # On garde le motif entier dans le monde, même près d'un bord
+    decalage_x = min(max(decalage_x, -min(xs)), MONDE_LARGEUR - 1 - max(xs))
+    decalage_y = min(max(decalage_y, -min(ys)), MONDE_HAUTEUR - 1 - max(ys))
+
+    return {(x + decalage_x, y + decalage_y) for (x, y) in motif}
+
+
+def dessiner_cellules(fenetre, cellules, vue_x, vue_y, zoom, couleur,
+                      colonne_min, ligne_min, colonne_max, ligne_max):
+    """Dessine des cellules visibles avec la couleur donnée."""
+    for (x, y) in cellules:
+        if not (colonne_min <= x < colonne_max and ligne_min <= y < ligne_max):
+            continue
+
+        gauche = round((x - vue_x) * zoom)
+        haut = round((y - vue_y) * zoom)
+        largeur = max(1, round((x + 1 - vue_x) * zoom) - gauche)
+        hauteur = max(1, round((y + 1 - vue_y) * zoom) - haut)
+
+        pygame.draw.rect(fenetre, couleur, (gauche, haut, largeur, hauteur))
+
+
+def dessiner_grille(fenetre, vivantes, vue_x, vue_y, zoom, apercu=None):
+    """Dessine les cellules vivantes, l'aperçu du motif et les lignes de la grille."""
     fenetre.fill(NOIR)
 
-    for y in range(HAUTEUR):
-        for x in range(LARGEUR):
-            if grille[y][x]:
-                rect = pygame.Rect(
-                    x * CASE_SIZE,
-                    y * CASE_SIZE,
-                    CASE_SIZE,
-                    CASE_SIZE
-                )
-                pygame.draw.rect(fenetre, BLANC, rect)
+    nombre = cellules_visibles(zoom)
 
-    # Lignes de séparation entre les cellules
-    for x in range(LARGEUR + 1):
-        position = x * CASE_SIZE
-        pygame.draw.line(
-            fenetre, GRIS,
-            (position, 0),
-            (position, WINDOW_SIZE)
+    # Partie du monde visible dans la fenêtre
+    colonne_min = max(0, int(vue_x))
+    ligne_min = max(0, int(vue_y))
+    colonne_max = min(MONDE_LARGEUR, int(vue_x + nombre) + 1)
+    ligne_max = min(MONDE_HAUTEUR, int(vue_y + nombre) + 1)
+
+    # Cellules vivantes visibles
+    dessiner_cellules(
+        fenetre, vivantes, vue_x, vue_y, zoom, BLANC,
+        colonne_min, ligne_min, colonne_max, ligne_max
+    )
+
+    # Aperçu du motif sous la souris
+    if apercu:
+        dessiner_cellules(
+            fenetre, apercu, vue_x, vue_y, zoom, BLEU,
+            colonne_min, ligne_min, colonne_max, ligne_max
         )
 
-    for y in range(HAUTEUR + 1):
-        position = y * CASE_SIZE
-        pygame.draw.line(
-            fenetre, GRIS,
-            (0, position),
-            (WINDOW_SIZE, position)
-        )
+    # Lignes de séparation : inutiles quand les cellules sont trop petites
+    if zoom >= 4:
+        for x in range(colonne_min, colonne_max + 1):
+            position = round((x - vue_x) * zoom)
+            pygame.draw.line(fenetre, GRIS, (position, 0), (position, WINDOW_SIZE))
+
+        for y in range(ligne_min, ligne_max + 1):
+            position = round((y - vue_y) * zoom)
+            pygame.draw.line(fenetre, GRIS, (0, position), (WINDOW_SIZE, position))
 
 
-def nouvelle_grille():
-    """Crée une grille aléatoire : True = vivante, False = morte."""
-    return [
-        [random.random() < PROBA_VIE for _ in range(LARGEUR)]
-        for _ in range(HAUTEUR)
-    ]
+def dessiner_legende(fenetre, police, motif_actif):
+    """Affiche la liste des motifs et les commandes."""
+    lignes = []
+
+    for numero, nom in enumerate(MOTIFS, start=1):
+        lignes.append((f"{numero}  {nom}", nom == motif_actif[0] if motif_actif else False))
+
+    lignes.append(("", False))
+    lignes.append(("F  Importer un fichier .rle", False))
+    lignes.append(("Clic gauche  Poser le motif", False))
+    lignes.append(("Echap ou clic droit  Annuler", False))
+
+    largeur = max(police.size(texte)[0] for texte, _ in lignes) + 16
+    hauteur = len(lignes) * 20 + 12
+
+    fond = pygame.Surface((largeur, hauteur), pygame.SRCALPHA)
+    fond.fill((0, 0, 0, 160))
+    fenetre.blit(fond, (8, 8))
+
+    for i, (texte, actif) in enumerate(lignes):
+        if not texte:
+            continue
+
+        couleur = JAUNE if actif else BLANC
+        image = police.render(texte, True, couleur)
+        fenetre.blit(image, (16, 14 + i * 20))
 
 
-def voisins(grille, x, y):
+# ---------- Jeu de la vie ----------
+
+def voisins(vivantes, x, y):
     """Compte les voisins vivants, avec des bords toriques."""
     total = 0
 
@@ -76,45 +352,58 @@ def voisins(grille, x, y):
             if dx == 0 and dy == 0:
                 continue
 
-            nx = (x + dx) % LARGEUR
-            ny = (y + dy) % HAUTEUR
+            nx = (x + dx) % MONDE_LARGEUR
+            ny = (y + dy) % MONDE_HAUTEUR
 
-            if grille[ny][nx]:
+            if (nx, ny) in vivantes:
                 total += 1
 
     return total
 
 
-def generation_suivante(grille):
-    """Calcule la génération suivante selon les règles de Conway."""
-    nouvelle = []
+def generation_suivante(vivantes):
+    """Calcule la génération suivante selon les règles de Conway (B3/S23)."""
+    if not vivantes:
+        return set()
 
-    for y in range(HAUTEUR):
-        ligne = []
+    # Seules les cellules vivantes et leurs voisines peuvent changer
+    candidates = set()
 
-        for x in range(LARGEUR):
-            n = voisins(grille, x, y)
-            vivante = grille[y][x]
+    for (x, y) in vivantes:
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                candidates.add(
+                    ((x + dx) % MONDE_LARGEUR, (y + dy) % MONDE_HAUTEUR)
+                )
 
-            # Une cellule survit avec 2 ou 3 voisins.
+    nouvelle = set()
+
+    for (x, y) in candidates:
+        n = voisins(vivantes, x, y)
+
+        if (x, y) in vivantes:
+            # Une cellule vivante survit avec 2 ou 3 voisins.
+            if n in SURVIE:
+                nouvelle.add((x, y))
+        else:
             # Une cellule morte naît avec exactement 3 voisins.
-            ligne.append(n == 3 or (vivante and n == 2))
-
-        nouvelle.append(ligne)
+            if n in NAISSANCE:
+                nouvelle.add((x, y))
 
     return nouvelle
 
 
-
 def main():
     fenetre = init_fenetre()
+    police = creer_police()
     horloge = pygame.time.Clock()
 
-    # On commence avec une grille entièrement vide
-    grille = [
-        [False for _ in range(LARGEUR)]
-        for _ in range(HAUTEUR)
-    ]
+    # Ensemble des cellules vivantes : (colonne, ligne)
+    vivantes = set()
+    vue_x, vue_y, zoom = vue_initiale()
+
+    # Motif choisi : (nom, cellules) ou None
+    motif_actif = None
 
     generation = 0
     temps_ecoule = 0
@@ -127,65 +416,156 @@ def main():
             if evenement.type == pygame.QUIT:
                 en_cours = False
 
+            elif evenement.type == pygame.MOUSEWHEEL:
+                # Molette : zoom avant / arrière autour de la souris
+                souris_x, souris_y = pygame.mouse.get_pos()
+                facteur = FACTEUR_ZOOM ** evenement.y
+                vue_x, vue_y, zoom = zoom_autour(
+                    vue_x, vue_y, zoom, facteur, souris_x, souris_y
+                )
+
             elif evenement.type == pygame.KEYDOWN:
 
-                # Quitter
+                # Quitter, ou annuler le motif en cours
                 if evenement.key == pygame.K_ESCAPE:
-                    en_cours = False
+                    if motif_actif:
+                        motif_actif = None
+                    else:
+                        en_cours = False
 
                 # Pause / reprise
                 elif evenement.key == pygame.K_SPACE:
                     en_pause = not en_pause
 
-                # Effacer la grille
+                # Choix d'un motif de base (touches 1 à 9)
+                elif pygame.K_1 <= evenement.key <= pygame.K_9:
+                    numero = evenement.key - pygame.K_1
+
+                    if numero < len(MOTIFS):
+                        nom = list(MOTIFS)[numero]
+                        motif_actif = (nom, MOTIFS[nom])
+
+                # Importer un fichier .rle
+                elif evenement.key == pygame.K_f:
+                    motif = importer_fichier_rle()
+
+                    if motif:
+                        motif_actif = motif
+
+                # Zoom au clavier autour du centre de la fenêtre
+                elif evenement.key in (pygame.K_PLUS, pygame.K_KP_PLUS, pygame.K_EQUALS):
+                    centre = WINDOW_SIZE / 2
+                    vue_x, vue_y, zoom = zoom_autour(
+                        vue_x, vue_y, zoom, FACTEUR_ZOOM, centre, centre
+                    )
+
+                elif evenement.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
+                    centre = WINDOW_SIZE / 2
+                    vue_x, vue_y, zoom = zoom_autour(
+                        vue_x, vue_y, zoom, 1 / FACTEUR_ZOOM, centre, centre
+                    )
+
+                # Revenir à la vue de départ : 150 x 150 cellules
+                elif evenement.key == pygame.K_0:
+                    vue_x, vue_y, zoom = vue_initiale()
+
+                # Effacer le monde
                 elif evenement.key == pygame.K_r:
-                    grille = [
-                        [False for _ in range(LARGEUR)]
-                        for _ in range(HAUTEUR)
-                    ]
+                    vivantes = set()
                     generation = 0
                     temps_ecoule = 0
                     en_pause = True
+
+                # Remplir au hasard la zone visible
+                elif evenement.key == pygame.K_n:
+                    colonne_min = max(0, int(vue_x))
+                    ligne_min = max(0, int(vue_y))
+                    colonne_max = min(MONDE_LARGEUR, int(vue_x + cellules_visibles(zoom)))
+                    ligne_max = min(MONDE_HAUTEUR, int(vue_y + cellules_visibles(zoom)))
+
+                    for y in range(ligne_min, ligne_max):
+                        for x in range(colonne_min, colonne_max):
+                            if random.random() < PROBA_VIE:
+                                vivantes.add((x, y))
 
                 # Démarrer ou arrêter la simulation
                 elif evenement.key == pygame.K_RETURN:
                     en_pause = not en_pause
 
-        # Détection des boutons de la souris maintenus
+            elif evenement.type == pygame.MOUSEBUTTONDOWN:
+
+                if evenement.button == 3 and motif_actif:
+                    # Clic droit : on annule le motif
+                    motif_actif = None
+
+                elif evenement.button == 1 and motif_actif:
+                    # Clic gauche : on pose le motif sous la souris
+                    position = position_souris(vue_x, vue_y, zoom)
+
+                    if position:
+                        vivantes |= cellules_du_motif(motif_actif[1], *position)
+
+        # Déplacement de la vue avec les flèches
+        touches = pygame.key.get_pressed()
+        delta = horloge.tick(60) / 1000
+
+        if touches[pygame.K_LEFT]:
+            vue_x -= VITESSE_DEPLACEMENT * delta / zoom
+        if touches[pygame.K_RIGHT]:
+            vue_x += VITESSE_DEPLACEMENT * delta / zoom
+        if touches[pygame.K_UP]:
+            vue_y -= VITESSE_DEPLACEMENT * delta / zoom
+        if touches[pygame.K_DOWN]:
+            vue_y += VITESSE_DEPLACEMENT * delta / zoom
+
+        # Détection des boutons de la souris maintenus, pour dessiner à main levée
         boutons = pygame.mouse.get_pressed()
 
-        if boutons[0] or boutons[2]:
-            x, y = pygame.mouse.get_pos()
+        if not motif_actif and (boutons[0] or boutons[2]):
+            position = position_souris(vue_x, vue_y, zoom)
 
-            colonne = x // CASE_SIZE
-            ligne = y // CASE_SIZE
-
-            if 0 <= colonne < LARGEUR and 0 <= ligne < HAUTEUR:
+            if position:
                 if boutons[0]:
-                    grille[ligne][colonne] = True
-
+                    vivantes.add(position)
                 elif boutons[2]:
-                    grille[ligne][colonne] = False
+                    vivantes.discard(position)
 
-        # Gestion du temps
-        delta = horloge.tick(60) / 1000
+        # On garde la vue dans le monde
+        vue_x, vue_y = borner_vue(vue_x, vue_y, zoom)
 
         # Évolution automatique
         if not en_pause:
             temps_ecoule += delta
 
             if temps_ecoule >= INTERVALLE:
-                grille = generation_suivante(grille)
+                vivantes = generation_suivante(vivantes)
                 generation += 1
                 temps_ecoule = 0
 
+        # Aperçu du motif sous la souris
+        apercu = None
+
+        if motif_actif:
+            position = position_souris(vue_x, vue_y, zoom)
+
+            if position:
+                apercu = cellules_du_motif(motif_actif[1], *position)
+
         # Affichage
-        dessiner_grille(fenetre, grille)
+        dessiner_grille(fenetre, vivantes, vue_x, vue_y, zoom, apercu)
+        dessiner_legende(fenetre, police, motif_actif)
 
         etat = "Pause" if en_pause else "En cours"
-        pygame.display.set_caption(
-            f"Jeu de la Vie - Generation {generation} - {etat}"
+        nombre = int(cellules_visibles(zoom))
+        titre = (
+            f"Jeu de la Vie - Conway B3/S23 - Gen {generation} - {etat} - "
+            f"{nombre} x {nombre} cellules visibles - Zoom x{zoom:.2f}"
         )
+
+        if motif_actif:
+            titre += f" - Motif : {motif_actif[0]}"
+
+        pygame.display.set_caption(titre)
 
         pygame.display.flip()
 

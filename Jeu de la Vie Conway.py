@@ -36,6 +36,28 @@ GRIS = (40, 40, 40)
 BLEU = (90, 150, 255)
 JAUNE = (255, 220, 80)
 
+# ---------- Plateau binaire ----------
+# Le monde est stocké en lignes d'entiers binaires : 8 bits par cellule.
+# Avec 8 bits, on peut additionner les voisins (0 à 9) sans retenue, et
+# chaque cellule occupe exactement un octet : le dessin est immédiat.
+# Le calcul d'une génération ne dépend donc plus du nombre de cellules,
+# ce qui rend les très gros motifs utilisables.
+BITS_CELLULE = 8
+BITS_LIGNE = BITS_CELLULE * MONDE_LARGEUR
+MASQUE_LIGNE = (1 << BITS_LIGNE) - 1
+MASQUE_CELLULE = (1 << BITS_CELLULE) - 1
+DECALAGE_BORD = BITS_CELLULE * (MONDE_LARGEUR - 1)
+MASQUE_CELLULES = sum(1 << (BITS_CELLULE * x) for x in range(MONDE_LARGEUR))
+
+VOISINAGES = tuple(sorted(set(NAISSANCE) | set(SURVIE)))
+NAISSANCE_SET = set(NAISSANCE)
+SURVIE_SET = set(SURVIE)
+
+TAILLE_LIGNE_OCTETS = BITS_LIGNE // 8
+
+# À partir de ce zoom, on dessine chaque cellule à sa taille (pour la grille)
+ZOOM_DESSIN_CELLULES = 4.0
+
 
 # ---------- Motifs de base, au format RLE ----------
 
@@ -277,7 +299,55 @@ def dessiner_cellules(fenetre, cellules, vue_x, vue_y, zoom, couleur,
         pygame.draw.rect(fenetre, couleur, (gauche, haut, largeur, hauteur))
 
 
-def dessiner_grille(fenetre, vivantes, vue_x, vue_y, zoom, apercu=None):
+def dessiner_plateau(fenetre, plateau, vue_x, vue_y, zoom, couleur,
+                     colonne_min, ligne_min, colonne_max, ligne_max):
+    """Dessine les cellules vivantes du plateau, seulement dans la zone visible."""
+    largeur_bits = BITS_CELLULE * (colonne_max - colonne_min)
+
+    if largeur_bits <= 0:
+        return
+
+    masque_zone = (1 << largeur_bits) - 1
+    decalage = BITS_CELLULE * colonne_min
+
+    for y in range(ligne_min, ligne_max):
+        ligne = (plateau[y] >> decalage) & masque_zone
+
+        if not ligne:
+            continue
+
+        haut = round((y - vue_y) * zoom)
+        hauteur = max(1, round((y + 1 - vue_y) * zoom) - haut)
+
+        # On saute directement d'une cellule vivante à la suivante
+        while ligne:
+            bit = ligne & -ligne
+            x = colonne_min + (bit.bit_length() - 1) // BITS_CELLULE
+            gauche = round((x - vue_x) * zoom)
+            largeur = max(1, round((x + 1 - vue_x) * zoom) - gauche)
+            pygame.draw.rect(fenetre, couleur, (gauche, haut, largeur, hauteur))
+            ligne ^= bit
+
+
+def image_du_monde(plateau, colonne_min, colonne_max, ligne_min, ligne_max):
+    """Image d'un pixel par cellule pour la partie visible du monde."""
+    largeur = colonne_max - colonne_min
+    hauteur = ligne_max - ligne_min
+
+    morceaux = []
+
+    for y in range(ligne_min, ligne_max):
+        # 1 octet par cellule, puis on garde les colonnes visibles
+        octets = plateau[y].to_bytes(TAILLE_LIGNE_OCTETS, "little")
+        morceaux.append(octets[colonne_min:colonne_min + largeur])
+
+    # 1 octet par cellule : 0 = noir, 1 = blanc
+    image = pygame.image.frombuffer(b"".join(morceaux), (largeur, hauteur), "P")
+    image.set_palette([NOIR, BLANC])
+    return image.convert()
+
+
+def dessiner_grille(fenetre, plateau, vue_x, vue_y, zoom, apercu=None):
     """Dessine les cellules vivantes, l'aperçu du motif et les lignes de la grille."""
     fenetre.fill(NOIR)
 
@@ -289,21 +359,19 @@ def dessiner_grille(fenetre, vivantes, vue_x, vue_y, zoom, apercu=None):
     colonne_max = min(MONDE_LARGEUR, int(vue_x + nombre) + 1)
     ligne_max = min(MONDE_HAUTEUR, int(vue_y + nombre) + 1)
 
-    # Cellules vivantes visibles
-    dessiner_cellules(
-        fenetre, vivantes, vue_x, vue_y, zoom, BLANC,
-        colonne_min, ligne_min, colonne_max, ligne_max
-    )
-
-    # Aperçu du motif sous la souris
-    if apercu:
-        dessiner_cellules(
-            fenetre, apercu, vue_x, vue_y, zoom, BLEU,
+    if zoom >= ZOOM_DESSIN_CELLULES:
+        # Vue rapprochée : une cellule = un rectangle, avec la grille
+        dessiner_plateau(
+            fenetre, plateau, vue_x, vue_y, zoom, BLANC,
             colonne_min, ligne_min, colonne_max, ligne_max
         )
 
-    # Lignes de séparation : inutiles quand les cellules sont trop petites
-    if zoom >= 4:
+        if apercu:
+            dessiner_cellules(
+                fenetre, apercu, vue_x, vue_y, zoom, BLEU,
+                colonne_min, ligne_min, colonne_max, ligne_max
+            )
+
         for x in range(colonne_min, colonne_max + 1):
             position = round((x - vue_x) * zoom)
             pygame.draw.line(fenetre, GRIS, (position, 0), (position, WINDOW_SIZE))
@@ -311,6 +379,34 @@ def dessiner_grille(fenetre, vivantes, vue_x, vue_y, zoom, apercu=None):
         for y in range(ligne_min, ligne_max + 1):
             position = round((y - vue_y) * zoom)
             pygame.draw.line(fenetre, GRIS, (0, position), (WINDOW_SIZE, position))
+
+        return
+
+    # Vue éloignée : on construit une image d'un pixel par cellule, puis on
+    # l'agrandit ou la réduit. Le coût ne dépend plus du nombre de cellules.
+    image = image_du_monde(plateau, colonne_min, colonne_max, ligne_min, ligne_max)
+
+    gauche = round((colonne_min - vue_x) * zoom)
+    haut = round((ligne_min - vue_y) * zoom)
+    largeur = max(1, round((colonne_max - vue_x) * zoom) - gauche)
+    hauteur = max(1, round((ligne_max - vue_y) * zoom) - haut)
+
+    if zoom >= 1:
+        grande = pygame.transform.scale(image, (largeur, hauteur))
+    else:
+        # Plusieurs cellules par pixel : on moyenne pour ne rien perdre,
+        # puis on double la luminosité pour que les cellules isolées se voient
+        grande = pygame.transform.smoothscale(image, (largeur, hauteur))
+        grande.blit(grande, (0, 0), special_flags=pygame.BLEND_RGB_ADD)
+
+    fenetre.blit(grande, (gauche, haut))
+
+    # Aperçu du motif sous la souris
+    if apercu:
+        dessiner_cellules(
+            fenetre, apercu, vue_x, vue_y, zoom, BLEU,
+            colonne_min, ligne_min, colonne_max, ligne_max
+        )
 
 
 def dessiner_legende(fenetre, police, motif_actif):
@@ -324,6 +420,7 @@ def dessiner_legende(fenetre, police, motif_actif):
     lignes.append(("F  Importer un fichier .rle", False))
     lignes.append(("Clic gauche  Poser le motif", False))
     lignes.append(("Echap ou clic droit  Annuler", False))
+    lignes.append(("H  Masquer l'aide", False))
 
     largeur = max(police.size(texte)[0] for texte, _ in lignes) + 16
     hauteur = len(lignes) * 20 + 12
@@ -343,52 +440,86 @@ def dessiner_legende(fenetre, police, motif_actif):
 
 # ---------- Jeu de la vie ----------
 
-def voisins(vivantes, x, y):
-    """Compte les voisins vivants, avec des bords toriques."""
-    total = 0
-
-    for dy in (-1, 0, 1):
-        for dx in (-1, 0, 1):
-            if dx == 0 and dy == 0:
-                continue
-
-            nx = (x + dx) % MONDE_LARGEUR
-            ny = (y + dy) % MONDE_HAUTEUR
-
-            if (nx, ny) in vivantes:
-                total += 1
-
-    return total
+def plateau_vide():
+    """Plateau vide : une ligne de bits par ligne du monde."""
+    return [0] * MONDE_HAUTEUR
 
 
-def generation_suivante(vivantes):
-    """Calcule la génération suivante selon les règles de Conway (B3/S23)."""
-    if not vivantes:
-        return set()
+def poser_cellules(plateau, cellules):
+    """Ajoute des cellules (x, y) au plateau."""
+    for (x, y) in cellules:
+        plateau[y] |= 1 << (BITS_CELLULE * x)
 
-    # Seules les cellules vivantes et leurs voisines peuvent changer
-    candidates = set()
 
-    for (x, y) in vivantes:
-        for dy in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                candidates.add(
-                    ((x + dx) % MONDE_LARGEUR, (y + dy) % MONDE_HAUTEUR)
-                )
+def poser_cellule(plateau, x, y):
+    """Ajoute une cellule (x, y) au plateau."""
+    plateau[y] |= 1 << (BITS_CELLULE * x)
 
-    nouvelle = set()
 
-    for (x, y) in candidates:
-        n = voisins(vivantes, x, y)
+def effacer_cellule(plateau, x, y):
+    """Enlève une cellule (x, y) du plateau."""
+    plateau[y] &= ~(1 << (BITS_CELLULE * x))
 
-        if (x, y) in vivantes:
-            # Une cellule vivante survit avec 2 ou 3 voisins.
-            if n in SURVIE:
-                nouvelle.add((x, y))
-        else:
-            # Une cellule morte naît avec exactement 3 voisins.
-            if n in NAISSANCE:
-                nouvelle.add((x, y))
+
+def generation_suivante(plateau):
+    """Calcule la génération suivante, ligne par ligne, avec des entiers binaires.
+
+    Le coût ne dépend pas du nombre de cellules vivantes : un gros motif
+    comme une machine de Turing reste fluide.
+    """
+    nouvelle = [0] * MONDE_HAUTEUR
+    masque = MASQUE_CELLULES
+    bord = DECALAGE_BORD
+
+    for y in range(MONDE_HAUTEUR):
+        haut = plateau[(y - 1) % MONDE_HAUTEUR]
+        centre = plateau[y]
+        bas = plateau[(y + 1) % MONDE_HAUTEUR]
+
+        # Ligne inutile : ni elle ni ses voisines ne peuvent rien produire
+        if haut == 0 and centre == 0 and bas == 0:
+            continue
+
+        # Somme verticale : 0 à 3 voisins par cellule, sans retenue
+        somme = haut + centre + bas
+
+        # Ajout des voisins de gauche et de droite, avec retour aux bords
+        voisins = (
+            somme
+            + (((somme << BITS_CELLULE) & MASQUE_LIGNE) | (somme >> bord))
+            + ((somme >> BITS_CELLULE) | ((somme & MASQUE_CELLULE) << bord))
+        )
+
+        # La somme comptait la cellule elle-même : on la retire
+        voisins -= centre
+
+        # Les 4 bits du nombre de voisins, cellule par cellule
+        b0 = voisins & masque
+        b1 = (voisins >> 1) & masque
+        b2 = (voisins >> 2) & masque
+        b3 = (voisins >> 3) & masque
+
+        bits = (b0, b1, b2, b3)
+        inverses = (masque ^ b0, masque ^ b1, masque ^ b2, masque ^ b3)
+
+        naissances = 0
+        survies = 0
+
+        # Une cellule naît ou survit selon les règles choisies
+        for valeur in VOISINAGES:
+            m = bits[0] if valeur & 1 else inverses[0]
+            m &= bits[1] if valeur & 2 else inverses[1]
+            m &= bits[2] if valeur & 4 else inverses[2]
+            m &= bits[3] if valeur & 8 else inverses[3]
+
+            if valeur in NAISSANCE_SET:
+                naissances |= m
+
+            if valeur in SURVIE_SET:
+                survies |= m
+
+        # Naissances sur les cellules mortes, plus les cellules vivantes qui survivent
+        nouvelle[y] = (naissances & (masque ^ centre)) | (survies & centre)
 
     return nouvelle
 
@@ -398,8 +529,8 @@ def main():
     police = creer_police()
     horloge = pygame.time.Clock()
 
-    # Ensemble des cellules vivantes : (colonne, ligne)
-    vivantes = set()
+    # Plateau du monde : une ligne de bits par ligne
+    plateau = plateau_vide()
     vue_x, vue_y, zoom = vue_initiale()
 
     # Motif choisi : (nom, cellules) ou None
@@ -409,6 +540,11 @@ def main():
     temps_ecoule = 0
     en_pause = True
     en_cours = True
+    afficher_aide = False
+
+    # Numéro de version du monde : sert à savoir s'il faut redessiner
+    version = 0
+    signature_precedente = None
 
     while en_cours:
         for evenement in pygame.event.get():
@@ -445,6 +581,10 @@ def main():
                         nom = list(MOTIFS)[numero]
                         motif_actif = (nom, MOTIFS[nom])
 
+                # Afficher ou masquer l'aide
+                elif evenement.key == pygame.K_h:
+                    afficher_aide = not afficher_aide
+
                 # Importer un fichier .rle
                 elif evenement.key == pygame.K_f:
                     motif = importer_fichier_rle()
@@ -471,10 +611,11 @@ def main():
 
                 # Effacer le monde
                 elif evenement.key == pygame.K_r:
-                    vivantes = set()
+                    plateau = plateau_vide()
                     generation = 0
                     temps_ecoule = 0
                     en_pause = True
+                    version += 1
 
                 # Remplir au hasard la zone visible
                 elif evenement.key == pygame.K_n:
@@ -483,10 +624,14 @@ def main():
                     colonne_max = min(MONDE_LARGEUR, int(vue_x + cellules_visibles(zoom)))
                     ligne_max = min(MONDE_HAUTEUR, int(vue_y + cellules_visibles(zoom)))
 
-                    for y in range(ligne_min, ligne_max):
-                        for x in range(colonne_min, colonne_max):
-                            if random.random() < PROBA_VIE:
-                                vivantes.add((x, y))
+                    depart = {
+                        (x, y)
+                        for y in range(ligne_min, ligne_max)
+                        for x in range(colonne_min, colonne_max)
+                        if random.random() < PROBA_VIE
+                    }
+                    poser_cellules(plateau, depart)
+                    version += 1
 
                 # Démarrer ou arrêter la simulation
                 elif evenement.key == pygame.K_RETURN:
@@ -503,7 +648,8 @@ def main():
                     position = position_souris(vue_x, vue_y, zoom)
 
                     if position:
-                        vivantes |= cellules_du_motif(motif_actif[1], *position)
+                        poser_cellules(plateau, cellules_du_motif(motif_actif[1], *position))
+                        version += 1
 
         # Déplacement de la vue avec les flèches
         touches = pygame.key.get_pressed()
@@ -526,9 +672,12 @@ def main():
 
             if position:
                 if boutons[0]:
-                    vivantes.add(position)
+                    poser_cellule(plateau, *position)
+                    version += 1
+
                 elif boutons[2]:
-                    vivantes.discard(position)
+                    effacer_cellule(plateau, *position)
+                    version += 1
 
         # On garde la vue dans le monde
         vue_x, vue_y = borner_vue(vue_x, vue_y, zoom)
@@ -538,9 +687,10 @@ def main():
             temps_ecoule += delta
 
             if temps_ecoule >= INTERVALLE:
-                vivantes = generation_suivante(vivantes)
+                plateau = generation_suivante(plateau)
                 generation += 1
                 temps_ecoule = 0
+                version += 1
 
         # Aperçu du motif sous la souris
         apercu = None
@@ -551,23 +701,32 @@ def main():
             if position:
                 apercu = cellules_du_motif(motif_actif[1], *position)
 
-        # Affichage
-        dessiner_grille(fenetre, vivantes, vue_x, vue_y, zoom, apercu)
-        dessiner_legende(fenetre, police, motif_actif)
+        # Affichage : on redessine seulement quand l'image change
+        signature = (
+            version, vue_x, vue_y, zoom, apercu, afficher_aide,
+            motif_actif[0] if motif_actif else None, pygame.mouse.get_pos()
+        )
+
+        if signature != signature_precedente:
+            dessiner_grille(fenetre, plateau, vue_x, vue_y, zoom, apercu)
+
+            if afficher_aide:
+                dessiner_legende(fenetre, police, motif_actif)
+
+            pygame.display.flip()
+            signature_precedente = signature
 
         etat = "Pause" if en_pause else "En cours"
         nombre = int(cellules_visibles(zoom))
         titre = (
             f"Jeu de la Vie - Conway B3/S23 - Gen {generation} - {etat} - "
-            f"{nombre} x {nombre} cellules visibles - Zoom x{zoom:.2f}"
+            f"{nombre} x {nombre} cellules visibles - Zoom x{zoom:.2f} - H = aide"
         )
 
         if motif_actif:
             titre += f" - Motif : {motif_actif[0]}"
 
         pygame.display.set_caption(titre)
-
-        pygame.display.flip()
 
     pygame.quit()
 
